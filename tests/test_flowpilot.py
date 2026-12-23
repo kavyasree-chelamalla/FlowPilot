@@ -57,7 +57,7 @@ class FlowPilotTests(unittest.TestCase):
     def test_full_file_flow(self):
         rid,result=self.execute(self.save(DEMO))
         self.assertEqual(result["status"],"succeeded",result)
-        self.assertEqual({x["path"] for x in result["files"]},{"archive/report.csv","parsed/data.json"})
+        self.assertEqual({x["path"].replace("\\","/") for x in result["files"]},{"archive/report.csv","parsed/data.json"})
         j=self.client.get(f"/api/runs/{rid}/files/parsed/data.json").json()
         self.assertEqual(j[0]["rows"][1],["Sales","1500"])
     def test_independent_claims_and_cancel(self):
@@ -106,7 +106,7 @@ class FlowPilotTests(unittest.TestCase):
         with patch("flowpilot.engine.imaplib.IMAP4_SSL",Mailbox):
             _,result=self.execute(self.save({"name":"mail","allowed_hosts":[],"steps":[{"action":"email_fetch","credential":"mail","include_body":True},{"action":"read_file","file":"email/**/*.csv"}]}))
         self.assertEqual(result["status"],"succeeded",result)
-        self.assertTrue(any(x["path"].endswith("report.csv") for x in result["files"]))
+        self.assertTrue(any(x["path"].replace("\\","/").endswith("report.csv") for x in result["files"]))
     def test_human_verification_pause(self):
         plan={"name":"Verify","steps":[{"action":"await_approval","message":"Approve on trusted device."},{"action":"write_file","file":"approved.txt","content":"Approved"}]}
         rid=self.enqueue(self.save(plan)); run=db.claim("verification-test")
@@ -132,6 +132,103 @@ class FlowPilotTests(unittest.TestCase):
         with patch.dict(os.environ,{"AI_API_KEY":"test","AI_MODEL":"test"}),patch("flowpilot.planner.httpx.post",return_value=Response()):
             r=self.client.post("/api/chat",json={"message":"Organize a CSV"})
             self.assertEqual(r.status_code,200,r.text); self.assertEqual(r.json()["definition"]["name"],"Local CSV")
+    def test_browser_actions_with_mock_objects(self):
+        r=self.client.post("/api/credentials",json={"name":"Portal","kind":"browser","host":"127.0.0.1","username":"mock-user","secret":"mock-password","port":993})
+        self.assertEqual(r.status_code,200,r.text)
+
+        class MockLocator:
+            def __init__(self,values=None):
+                self.values=values or []
+                self.filled=[]
+                self.clicked=0
+            def fill(self,value):
+                self.filled.append(value)
+            def click(self,**kwargs):
+                self.clicked+=1
+            def wait_for(self,**kwargs):
+                pass
+            def count(self):
+                return len(self.values)
+            def nth(self,index):
+                return MockLocator([self.values[index]])
+            def get_attribute(self,name):
+                return self.values[0] if name=="href" else None
+            def inner_text(self):
+                return self.values[0]
+
+        class MockRequest:
+            def get(self,*args,**kwargs):
+                class Response:
+                    status=200
+                    ok=True
+                    headers={"content-length":"25"}
+                    def body(self):
+                        return b"account,amount\nSales,10\n"
+                    def dispose(self):
+                        pass
+                return Response()
+
+        class MockContext:
+            def __init__(self):
+                self.request=MockRequest()
+            def close(self):
+                pass
+
+        class MockPage:
+            url="http://127.0.0.1/"
+            def goto(self,*args,**kwargs):
+                pass
+
+        page=MockPage()
+        context=MockContext()
+        link_locator=MockLocator(["/report.csv"])
+        extract_locator=MockLocator(["North","South"])
+        locators={}
+
+        def mock_browser_page(engine):
+            engine.context=context
+            engine.page=page
+            return page
+        def mock_locator(engine,selector):
+            locators.setdefault(selector,MockLocator())
+            return locators[selector]
+        def mock_all_locator(engine,selector):
+            if selector=="a.report": return link_locator
+            if selector==".region": return extract_locator
+            return MockLocator()
+
+        plan={"name":"Mock browser flow","allowed_hosts":["127.0.0.1"],"steps":[
+            {"action":"goto","url":"http://127.0.0.1/"},
+            {"action":"fill_secret","selector":"#username","credential":"Portal","field":"username"},
+            {"action":"fill_secret","selector":"#password","credential":"Portal","field":"password"},
+            {"action":"fill","selector":"#note","value":"test data"},
+            {"action":"wait_for","selector":"#ready"},
+            {"action":"click","selector":"#submit"},
+            {"action":"download_links","selector":"a.report","folder":"incoming","max_items":10},
+            {"action":"extract","selector":".region","file":"mock/regions.json","max_items":100},
+            {"action":"read_file","file":"incoming/*.csv","output":"parsed/report.json"}
+        ]}
+        with patch.object(Engine,"browser_page",mock_browser_page),patch.object(Engine,"locator",mock_locator),patch.object(Engine,"all_locator",mock_all_locator):
+            _,result=self.execute(self.save(plan))
+
+        self.assertEqual(result["status"],"succeeded",result)
+        self.assertTrue(any(x["path"].endswith("report.csv") for x in result["files"]))
+        extracted=self.client.get("/api/runs/"+result["id"]+"/files/mock/regions.json").json()
+        self.assertEqual(extracted,["North","South"])
+        self.assertEqual(locators["#username"].filled,["mock-user"])
+        self.assertEqual(locators["#password"].filled,["mock-password"])
+        self.assertEqual(locators["#note"].filled,["test data"])
+        self.assertEqual(locators["#submit"].clicked,1)
+    def test_ai_planner_rejects_malformed_provider_response(self):
+        class MalformedResponse:
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"choices":[{"message":{"content":"not json"}}]}
+        with patch.dict(os.environ,{"AI_API_KEY":"test","AI_MODEL":"test"}),patch("flowpilot.planner.httpx.post",return_value=MalformedResponse()):
+            r=self.client.post("/api/chat",json={"message":"Make a workflow"})
+        self.assertEqual(r.status_code,400,r.text)
+        self.assertIn("AI request failed",r.json()["detail"])
     @unittest.skipUnless(browser_available(),"Chromium binary unavailable in test environment")
     def test_browser_download_and_human_otp(self):
         class Site(BaseHTTPRequestHandler):
@@ -156,7 +253,7 @@ class FlowPilotTests(unittest.TestCase):
             d=self.detail(rid)
             self.assertEqual(d["status"],"succeeded",d)
             self.assertNotIn("123456",json.dumps(d))
-            self.assertTrue(any(x["path"]=="downloads/report.csv" for x in d["files"]))
+            self.assertTrue(any(x["path"].replace("\\","/")=="downloads/report.csv" for x in d["files"]))
         finally:server.shutdown();server.server_close()
 
 if __name__=="__main__":unittest.main()

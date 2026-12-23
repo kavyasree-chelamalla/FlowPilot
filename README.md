@@ -162,7 +162,7 @@ The initial browser-based AI experience is plan-and-review, not a self-healing a
 
 ## Verification
 
-Run `python -m unittest discover -s tests -v`. Tests cover queue claim uniqueness, individual cancellation, local file workflow, schedules, credential encryption, IMAP attachment parsing with a mock, AI response validation with a mock, API token protection, and human verification pause. A browser integration test uses a local fixture website when a working Chromium binary is available; the initial build environment lacked one, so that test was skipped. A separate-process local smoke test also completed two independent workflow runs and downloaded their outputs. External accounts, live AI providers, PostgreSQL and Docker were not exercised in the initial environment. Validate these on your deployment machine.
+Run `python -m unittest discover -s tests -v`. Tests cover queue claim uniqueness, individual cancellation, local file workflow, schedules, credential encryption, IMAP attachment parsing with a mock, browser login/download/extraction actions with mock locators and responses, AI response success and malformed-response validation, API token protection, and human verification pause. A browser integration test uses a local fixture website when a working Chromium binary is available; the initial build environment lacked one, so that test was skipped. A separate-process local smoke test also completed two independent workflow runs and downloaded their outputs. External accounts, live AI providers, PostgreSQL and Docker were not exercised in the initial environment. Validate these on your deployment machine.
 
 ## Layout
 
