@@ -8,6 +8,7 @@ ARTIFACTS = ROOT / "artifacts"
 ARTIFACTS.mkdir(exist_ok=True)
 DB_URL = os.getenv("DATABASE_URL", "").strip()
 TOKEN = os.getenv("FLOWPILOT_TOKEN", "")
+VIEWER_TOKEN = os.getenv("FLOWPILOT_VIEWER_TOKEN", "")
 BROWSER_EXECUTABLE = os.getenv("BROWSER_EXECUTABLE")
 ALLOW_PRIVATE = os.getenv("FLOWPILOT_ALLOW_PRIVATE", "false").lower() == "true"
 MAX_BYTES = int(os.getenv("FLOWPILOT_MAX_FILE_BYTES", str(50 * 1024 * 1024)))

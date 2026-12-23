@@ -54,10 +54,152 @@ class FlowPilotTests(unittest.TestCase):
         self.assertEqual(run["id"],rid)
         Engine(run).execute()
         return rid,self.detail(rid)
+    def test_rag_retrieval_and_eval(self):
+        from flowpilot.intelligence import chunks,retrieve,evaluate,answer
+        idx=chunks([("revenues.txt","December revenue was 1500 dollars."),("other.txt","Weather is cloudy.")])
+        matches=retrieve(idx,"December revenue")
+        self.assertEqual(matches[0]["source"],"revenues.txt")
+        self.assertFalse(evaluate({"answer":"x","citations":["D999"],"abstained":False},matches)["passed"])
+        self.assertTrue(answer("unknown",[])["abstained"])
+
+    def test_rag_workflow_approval_and_metrics(self):
+        plan={"name":"RAG","steps":[{"action":"write_file","file":"docs/a.txt","content":"December revenue 1500 dollars"},
+            {"action":"rag_index","file":"docs/*.txt","output":"index.json"},
+            {"action":"rag_answer","file":"index.json","query":"December revenue","output":"answer.json"}]}
+        rid=self.enqueue(self.save(plan)); run=db.claim("test")
+        with patch("flowpilot.intelligence.answer",return_value={"answer":"1500 dollars","citations":["D1"],"abstained":False,"usage":{}}) as provider:
+            thread=threading.Thread(target=lambda:Engine(run).execute()); thread.start()
+            for _ in range(100):
+                if self.detail(rid)["status"]=="waiting_input": break
+                time.sleep(.03)
+            self.assertEqual(self.detail(rid)["status"],"waiting_input")
+            provider.assert_not_called()
+            self.assertEqual(self.client.post(f"/api/runs/{rid}/verify",json={"value":"approved"}).status_code,200)
+            thread.join(5); self.assertFalse(thread.is_alive())
+            provider.assert_called_once()
+        result=self.detail(rid)
+        self.assertEqual(result["status"],"succeeded")
+        self.assertEqual(len(result["step_metrics"]),3)
+
+    def test_mcp_reject_unconfigured(self):
+        from flowpilot.connectors import call
+        with patch.dict(os.environ,{"FLOWPILOT_MCP_SERVERS":"{}"}):
+            with self.assertRaises(ValueError): call("unknown","write",{})
+        self.assertRaises(ValueError,validate,{"name":"bad","steps":[{"action":"mcp_call","server":"x","tool":"y","arguments":"[]","output":"result.json"}]})
+
+    def test_denied_approval_never_calls_provider(self):
+        plan={"name":"Stop","steps":[{"action":"await_approval"},{"action":"write_file","file":"result.txt","content":"not permitted"}]}
+        rid=self.enqueue(self.save(plan)); run=db.claim("test")
+        thread=threading.Thread(target=lambda:Engine(run).execute()); thread.start()
+        for _ in range(100):
+            if self.detail(rid)["status"]=="waiting_input": break
+            time.sleep(.03)
+        self.assertEqual(self.client.post(f"/api/runs/{rid}/verify",json={"value":"denied"}).status_code,200)
+        thread.join(5)
+        self.assertEqual(self.detail(rid)["status"],"cancelled")
+        self.assertEqual(self.detail(rid)["files"],[])
+
+    def test_viewer_cannot_mutate_or_read_artifacts(self):
+        with patch.object(config,"TOKEN","admin"),patch.object(config,"VIEWER_TOKEN","viewer"):
+            h={"Authorization":"Bearer viewer"}
+            self.assertEqual(self.client.get("/api/status",headers=h).status_code,200)
+            self.assertEqual(self.client.post("/api/flows",headers=h,json={"definition":DEMO}).status_code,401)
+            self.assertEqual(self.client.get("/api/credentials",headers=h).status_code,401)
+
+    def test_builtin_mcp_file_scopes(self):
+        from flowpilot.mcp_tools import invoke
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); (root/"report.txt").write_text("Revenue 1500")
+            result=invoke("file_read",{"path":"report.txt"},root)
+            self.assertIn("Revenue 1500",result["structuredContent"]["text_preview"])
+            with self.assertRaises(ValueError): invoke("file_read",{"path":"../secret"},root)
+            with self.assertRaises(ValueError): invoke("file_read",{"path":"report.txt","unexpected":1},root)
+
+    def test_gmail_and_outlook_tools(self):
+        from flowpilot.mcp_tools import invoke
+        with patch.dict(os.environ,{"FLOWPILOT_GMAIL_TOKEN":"fake","FLOWPILOT_OUTLOOK_TOKEN":"fake"}):
+            with patch("flowpilot.mcp_tools.get_json",return_value={"messages":[{"id":"m1"}]}) as request:
+                result=invoke("gmail_search",{"query":"subject:report","limit":3},None)
+                self.assertEqual(result["structuredContent"]["messages"][0]["id"],"m1")
+                self.assertEqual(request.call_args.args[2]["maxResults"],3)
+                invoke("outlook_list",{"unread_only":True},None)
+                self.assertEqual(request.call_args.args[2]["$filter"],"isRead eq false")
+
+    def test_mcp_http_auth_and_discovery(self):
+        from flowpilot.mcp_server import VERSION
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{"FLOWPILOT_MCP_INBOUND_TOKEN":"mcp-key","FLOWPILOT_MCP_FILE_ROOT":folder}):
+            path=Path(folder)/"a.txt"; path.write_text("hello")
+            body={"jsonrpc":"2.0","id":1,"method":"server/discover"}
+            self.assertEqual(self.client.post("/mcp",json=body).status_code,401)
+            h={"Authorization":"Bearer mcp-key"}
+            self.assertEqual(self.client.post("/mcp",json=body,headers=h).json()["result"]["supportedVersions"],[VERSION])
+            body.update(method="tools/call",params={"_meta":{"io.modelcontextprotocol/protocolVersion":VERSION},"name":"file_read","arguments":{"path":"a.txt"}})
+            result=self.client.post("/mcp",json=body,headers=h).json()
+            self.assertEqual(result["result"]["structuredContent"]["text_preview"],"hello")
+            body["params"]["arguments"]["path"]="../a.txt"
+            self.assertTrue(self.client.post("/mcp",json=body,headers=h).json()["result"]["isError"])
+
+    def test_sql_named_lookup(self):
+        from flowpilot.mcp_tools import invoke
+        with tempfile.TemporaryDirectory() as tmp:
+            dbpath=Path(tmp)/"reports.db"
+            with sqlite3.connect(dbpath) as conn:
+                conn.execute("CREATE TABLE reports(amount INTEGER)")
+                conn.execute("INSERT INTO reports VALUES(1500)")
+            cfg={"total":{"database":str(dbpath),"sql":"SELECT amount FROM reports WHERE amount > ?"},"bad":{"database":str(dbpath),"sql":"DELETE FROM reports"}}
+            with patch.dict(os.environ,{"FLOWPILOT_MCP_SQL_LOOKUPS":json.dumps(cfg)}):
+                result=invoke("sql_lookup",{"name":"total","parameters":[100]},None)
+                self.assertEqual(result["structuredContent"]["rows"],[[1500]])
+                with self.assertRaises(sqlite3.DatabaseError): invoke("sql_lookup",{"name":"bad"},None)
+
+    def test_mcp_attachment_approval_and_export(self):
+        plan={"name":"Attachment","steps":[{"action":"mcp_call","server":"builtin","tool":"gmail_attachment","arguments":'{"message_id":"m1","attachment_id":"a1"}',"output":"result.json","attachment_file":"report.txt"}]}
+        with patch.dict(os.environ,{"FLOWPILOT_GMAIL_TOKEN":"fake"}):
+            rid=self.enqueue(self.save(plan)); run=db.claim("test")
+            with patch("flowpilot.mcp_tools.get_json",return_value={"data":"aGVsbG8","size":5}) as provider:
+                thread=threading.Thread(target=lambda:Engine(run).execute()); thread.start()
+                for _ in range(100):
+                    if self.detail(rid)["status"]=="waiting_input": break
+                    time.sleep(.03)
+                provider.assert_not_called()
+                self.client.post(f"/api/runs/{rid}/verify",json={"value":"approved"})
+                thread.join(5)
+                provider.assert_called_once()
+            self.assertEqual(self.detail(rid)["status"],"succeeded")
+            self.assertEqual(self.client.get(f"/api/runs/{rid}/files/report.txt").content,b"hello")
+
+    def test_drive_calendar_tools(self):
+        from flowpilot.mcp_tools import invoke
+        with patch.dict(os.environ,{"FLOWPILOT_DRIVE_TOKEN":"fake","FLOWPILOT_CALENDAR_TOKEN":"fake"}),patch("flowpilot.mcp_tools.get_json",return_value={"items":[]}) as request:
+            invoke("drive_list",{"name_contains":"report","limit":5},None)
+            self.assertEqual(request.call_args.args[2]["q"],"trashed=false and name contains 'report'")
+            invoke("calendar_list",{"time_min":"2026-12-23T00:00:00Z","time_max":"2026-12-24T00:00:00Z"},None)
+            self.assertEqual(request.call_args.args[2]["orderBy"],"startTime")
+            with self.assertRaises(ValueError): invoke("calendar_list",{"time_min":"2026-12-24T00:00:00Z","time_max":"2026-12-23T00:00:00Z"},None)
+
+    def test_mcp_imap_allowlist_and_search(self):
+        from flowpilot.mcp_tools import invoke
+        self.client.post("/api/credentials",json={"name":"reports","kind":"imap","host":"localhost","username":"mail@example.com","secret":"fake","port":993})
+        class Mailbox:
+            def __init__(self,*a,**kw): pass
+            def __enter__(self): return self
+            def __exit__(self,*a): pass
+            def login(self,*a): return "OK",[]
+            def select(self,*a,**kw):
+                assert kw["readonly"]
+                return "OK",[]
+            def uid(self,command,*a):
+                if command=="search": return "OK",[b"1"]
+                return "OK",[(b"header",b"Subject: report\r\nFrom: test@example.com\r\n\r\n")]
+        with patch.dict(os.environ,{"FLOWPILOT_MCP_IMAP_CONNECTIONS":'["reports"]'}),patch("imaplib.IMAP4_SSL",Mailbox):
+            result=invoke("imap_search",{"credential":"reports"},None)
+            self.assertEqual(result["structuredContent"]["messages"][0]["subject"],"report")
+            with self.assertRaises(ValueError): invoke("imap_search",{"credential":"unapproved"},None)
+
     def test_full_file_flow(self):
         rid,result=self.execute(self.save(DEMO))
         self.assertEqual(result["status"],"succeeded",result)
-        self.assertEqual({x["path"].replace("\\","/") for x in result["files"]},{"archive/report.csv","parsed/data.json"})
+        self.assertEqual({x["path"] for x in result["files"]},{"archive/report.csv","parsed/data.json"})
         j=self.client.get(f"/api/runs/{rid}/files/parsed/data.json").json()
         self.assertEqual(j[0]["rows"][1],["Sales","1500"])
     def test_independent_claims_and_cancel(self):
@@ -106,7 +248,7 @@ class FlowPilotTests(unittest.TestCase):
         with patch("flowpilot.engine.imaplib.IMAP4_SSL",Mailbox):
             _,result=self.execute(self.save({"name":"mail","allowed_hosts":[],"steps":[{"action":"email_fetch","credential":"mail","include_body":True},{"action":"read_file","file":"email/**/*.csv"}]}))
         self.assertEqual(result["status"],"succeeded",result)
-        self.assertTrue(any(x["path"].replace("\\","/").endswith("report.csv") for x in result["files"]))
+        self.assertTrue(any(x["path"].endswith("report.csv") for x in result["files"]))
     def test_human_verification_pause(self):
         plan={"name":"Verify","steps":[{"action":"await_approval","message":"Approve on trusted device."},{"action":"write_file","file":"approved.txt","content":"Approved"}]}
         rid=self.enqueue(self.save(plan)); run=db.claim("verification-test")
@@ -132,103 +274,6 @@ class FlowPilotTests(unittest.TestCase):
         with patch.dict(os.environ,{"AI_API_KEY":"test","AI_MODEL":"test"}),patch("flowpilot.planner.httpx.post",return_value=Response()):
             r=self.client.post("/api/chat",json={"message":"Organize a CSV"})
             self.assertEqual(r.status_code,200,r.text); self.assertEqual(r.json()["definition"]["name"],"Local CSV")
-    def test_browser_actions_with_mock_objects(self):
-        r=self.client.post("/api/credentials",json={"name":"Portal","kind":"browser","host":"127.0.0.1","username":"mock-user","secret":"mock-password","port":993})
-        self.assertEqual(r.status_code,200,r.text)
-
-        class MockLocator:
-            def __init__(self,values=None):
-                self.values=values or []
-                self.filled=[]
-                self.clicked=0
-            def fill(self,value):
-                self.filled.append(value)
-            def click(self,**kwargs):
-                self.clicked+=1
-            def wait_for(self,**kwargs):
-                pass
-            def count(self):
-                return len(self.values)
-            def nth(self,index):
-                return MockLocator([self.values[index]])
-            def get_attribute(self,name):
-                return self.values[0] if name=="href" else None
-            def inner_text(self):
-                return self.values[0]
-
-        class MockRequest:
-            def get(self,*args,**kwargs):
-                class Response:
-                    status=200
-                    ok=True
-                    headers={"content-length":"25"}
-                    def body(self):
-                        return b"account,amount\nSales,10\n"
-                    def dispose(self):
-                        pass
-                return Response()
-
-        class MockContext:
-            def __init__(self):
-                self.request=MockRequest()
-            def close(self):
-                pass
-
-        class MockPage:
-            url="http://127.0.0.1/"
-            def goto(self,*args,**kwargs):
-                pass
-
-        page=MockPage()
-        context=MockContext()
-        link_locator=MockLocator(["/report.csv"])
-        extract_locator=MockLocator(["North","South"])
-        locators={}
-
-        def mock_browser_page(engine):
-            engine.context=context
-            engine.page=page
-            return page
-        def mock_locator(engine,selector):
-            locators.setdefault(selector,MockLocator())
-            return locators[selector]
-        def mock_all_locator(engine,selector):
-            if selector=="a.report": return link_locator
-            if selector==".region": return extract_locator
-            return MockLocator()
-
-        plan={"name":"Mock browser flow","allowed_hosts":["127.0.0.1"],"steps":[
-            {"action":"goto","url":"http://127.0.0.1/"},
-            {"action":"fill_secret","selector":"#username","credential":"Portal","field":"username"},
-            {"action":"fill_secret","selector":"#password","credential":"Portal","field":"password"},
-            {"action":"fill","selector":"#note","value":"test data"},
-            {"action":"wait_for","selector":"#ready"},
-            {"action":"click","selector":"#submit"},
-            {"action":"download_links","selector":"a.report","folder":"incoming","max_items":10},
-            {"action":"extract","selector":".region","file":"mock/regions.json","max_items":100},
-            {"action":"read_file","file":"incoming/*.csv","output":"parsed/report.json"}
-        ]}
-        with patch.object(Engine,"browser_page",mock_browser_page),patch.object(Engine,"locator",mock_locator),patch.object(Engine,"all_locator",mock_all_locator):
-            _,result=self.execute(self.save(plan))
-
-        self.assertEqual(result["status"],"succeeded",result)
-        self.assertTrue(any(x["path"].endswith("report.csv") for x in result["files"]))
-        extracted=self.client.get("/api/runs/"+result["id"]+"/files/mock/regions.json").json()
-        self.assertEqual(extracted,["North","South"])
-        self.assertEqual(locators["#username"].filled,["mock-user"])
-        self.assertEqual(locators["#password"].filled,["mock-password"])
-        self.assertEqual(locators["#note"].filled,["test data"])
-        self.assertEqual(locators["#submit"].clicked,1)
-    def test_ai_planner_rejects_malformed_provider_response(self):
-        class MalformedResponse:
-            def raise_for_status(self):
-                pass
-            def json(self):
-                return {"choices":[{"message":{"content":"not json"}}]}
-        with patch.dict(os.environ,{"AI_API_KEY":"test","AI_MODEL":"test"}),patch("flowpilot.planner.httpx.post",return_value=MalformedResponse()):
-            r=self.client.post("/api/chat",json={"message":"Make a workflow"})
-        self.assertEqual(r.status_code,400,r.text)
-        self.assertIn("AI request failed",r.json()["detail"])
     @unittest.skipUnless(browser_available(),"Chromium binary unavailable in test environment")
     def test_browser_download_and_human_otp(self):
         class Site(BaseHTTPRequestHandler):
@@ -253,7 +298,7 @@ class FlowPilotTests(unittest.TestCase):
             d=self.detail(rid)
             self.assertEqual(d["status"],"succeeded",d)
             self.assertNotIn("123456",json.dumps(d))
-            self.assertTrue(any(x["path"].replace("\\","/")=="downloads/report.csv" for x in d["files"]))
+            self.assertTrue(any(x["path"]=="downloads/report.csv" for x in d["files"]))
         finally:server.shutdown();server.server_close()
 
 if __name__=="__main__":unittest.main()

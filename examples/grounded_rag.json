@@ -1,0 +1,5 @@
+{"name":"Grounded report analysis","allowed_hosts":[],"output_folder":"knowledge","steps":[
+{"action":"write_file","file":"docs/report.txt","content":"December revenue was 1500 dollars. Operations cost was 280 dollars."},
+{"action":"rag_index","file":"docs/*.txt","output":"index.json"},
+{"action":"rag_answer","file":"index.json","query":"What was December revenue?","output":"answer.json"}
+]}

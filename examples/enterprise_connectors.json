@@ -1,0 +1,4 @@
+{"name":"Enterprise connectors","allowed_hosts":[],"output_folder":"integrations","steps":[
+{"action":"api_get","connection":"reports","endpoint":"daily","output":"daily.json"},
+{"action":"mcp_call","server":"warehouse","tool":"get_report","arguments":"{\"report_id\":\"daily\"}","output":"warehouse.json"}
+]}

@@ -239,7 +239,8 @@ class Engine:
             value=self.challenge("otp",s.get("message","Enter the one-time code for this workflow."))
             try: self.locator(s["selector"]).fill(value)
             except Exception: raise ValueError("Verification form fill failed; check selector.") from None
-        elif a=="await_approval": self.challenge("approval",s.get("message","Approve the sign-in on your trusted device, then resume."))
+        elif a=="await_approval":
+            if self.challenge("approval",s.get("message","Approve the sign-in on your trusted device, then resume."))!="approved": raise Cancelled()
         elif a=="email_fetch": self.fetch_email(s)
         elif a=="read_file":
             if s["file"]=="last_download": paths=[self.path("last_download")]
@@ -260,6 +261,47 @@ class Engine:
                 if not p.is_relative_to(self.root): raise ValueError("File escapes run folder.")
                 target=unique_path(dest,p.name); shutil.move(str(p),str(target)); self.last_file=target
                 self.log("Moved "+str(target.relative_to(self.root)))
+        elif a=="rag_index":
+            from .intelligence import chunks
+            docs=[]
+            for p in list(self.root.glob(s["file"]))[:100]:
+                self.check()
+                if p.is_file() and p.resolve().is_relative_to(self.root):
+                    docs.append((str(p.relative_to(self.root)),json.dumps(parse_file(p),ensure_ascii=False)))
+            if not docs: raise ValueError("No matching documents to index.")
+            self.write_json(s["output"],chunks(docs))
+        elif a=="rag_answer":
+            from .intelligence import retrieve, answer
+            p=self.path(s["file"])
+            if p.stat().st_size>config.MAX_BYTES: raise ValueError("Index too large.")
+            evidence=retrieve(json.loads(p.read_text()),s["query"])
+            if evidence:
+                if self.challenge("approval","Approve sending retrieved document excerpts to the configured AI provider?")!="approved": raise Cancelled()
+            result=answer(s["query"],evidence)
+            result["evidence"]=[{"id":c["id"],"source":c["source"],"offset":c["offset"],"score":c["score"]} for c in evidence]
+            self.write_json(s["output"],result)
+        elif a=="api_get":
+            from .connectors import api_get
+            if self.challenge("approval",f"Approve API request to configured connection {s['connection']}, endpoint {s['endpoint']}?")!="approved": raise Cancelled()
+            self.write_json(s["output"],api_get(s["connection"],s["endpoint"]))
+        elif a=="mcp_call":
+            from .connectors import call,tool_catalog
+            if s["tool"] not in tool_catalog().get(s["server"],[]): raise ValueError("MCP tool not allowed.")
+            if self.challenge("approval",f"Approve MCP tool {s['server']}/{s['tool']} with arguments: {s['arguments']}")!="approved": raise Cancelled()
+            result=call(s["server"],s["tool"],json.loads(s["arguments"]),root=self.root)
+            if "attachment_file" in s:
+                import base64
+                data=result.get("structuredContent",{})
+                encoded=data.get("data") if s["tool"]=="gmail_attachment" else data.get("contentBytes")
+                if not isinstance(encoded,str): raise ValueError("Attachment has no supported binary payload.")
+                try:
+                    blob=base64.b64decode(encoded+"="*(-len(encoded)%4),altchars=b"-_",validate=True)
+                except Exception: raise ValueError("Invalid attachment payload.") from None
+                if len(blob)>config.MAX_BYTES: raise ValueError("Attachment too large.")
+                p=self.path(s["attachment_file"]); p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(blob); self.last_file=p
+                data.pop("data",None); data.pop("contentBytes",None)
+                result={"structuredContent":data,"saved_file":str(p.relative_to(self.root))}
+            self.write_json(s["output"],result)
         elif a=="mkdir": self.path(s["folder"]).mkdir(parents=True,exist_ok=True)
         elif a=="write_file":
             p=self.path(s["file"]); p.parent.mkdir(parents=True,exist_ok=True); p.write_text(s["content"],encoding="utf-8")
@@ -274,7 +316,20 @@ class Engine:
                 self.check()
                 with db.tx(True) as c: c.execute("UPDATE runs SET step=? WHERE id=?",(i,self.id))
                 self.log(f"Step {i}: {s['action']}")
-                self.step(s)
+                start=time.monotonic()
+                attempt=0
+                try:
+                    while True:
+                        attempt+=1
+                        try: self.step(s); break
+                        except OSError:
+                            # Only replay deterministic local writes/reads. Never retry external side effects.
+                            if s["action"] not in {"mkdir","write_file","read_file","rag_index"} or attempt>=3: raise
+                            self.check(); time.sleep(attempt)
+                    db.record_step(self.id,i,s["action"],attempt,round((time.monotonic()-start)*1000),"succeeded")
+                except Exception:
+                    db.record_step(self.id,i,s["action"],attempt,round((time.monotonic()-start)*1000),"failed")
+                    raise
             self.check()
             db.finish(self.id,"succeeded"); self.log("Execution completed.")
         except Cancelled:

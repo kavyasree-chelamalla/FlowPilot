@@ -13,7 +13,9 @@ from .engine import safe_path
 async def lifespan(app):
     db.init()
     yield
-app=FastAPI(title="FlowPilot",version="0.1.0",lifespan=lifespan,docs_url=None,redoc_url=None)
+app=FastAPI(title="FlowPilot",version="0.3.0",lifespan=lifespan,docs_url=None,redoc_url=None)
+from .mcp_server import router as mcp_router
+app.include_router(mcp_router)
 STATIC=Path(__file__).resolve().parent.parent/"static"
 
 @app.middleware("http")
@@ -21,7 +23,9 @@ async def authenticate(request:Request,call_next):
     if request.url.path.startswith("/api/"):
         if config.TOKEN:
             token=request.headers.get("Authorization","").removeprefix("Bearer ")
-            if not secrets.compare_digest(token,config.TOKEN):
+            if config.VIEWER_TOKEN and secrets.compare_digest(token,config.VIEWER_TOKEN) and request.method in ("GET","HEAD") and request.url.path in ("/api/status","/api/metrics","/api/runs"):
+                pass
+            elif not secrets.compare_digest(token,config.TOKEN):
                 return JSONResponse({"detail":"Authentication required."},status_code=401)
         else:
             # Local-only mode. Never expose without configured authentication.
@@ -123,7 +127,8 @@ def run_details(rid:str):
             if len(files)>=1000: break
             if p.is_file() and p.resolve().is_relative_to(root):
                 files.append({"path":str(p.relative_to(root)),"size":p.stat().st_size})
-    result=db.public_run(r); result["challenge"]=db.loads(r["challenge"]); result["logs"]=logs; result["files"]=files
+    with db.tx() as c: metrics=c.all("SELECT step,action,attempts,latency_ms,status FROM step_metrics WHERE run_id=? ORDER BY step",(rid,))
+    result=db.public_run(r); result["step_metrics"]=metrics; result["challenge"]=db.loads(r["challenge"]); result["logs"]=logs; result["files"]=files
     return result
 
 @app.post("/api/runs/{rid}/cancel")
@@ -144,8 +149,9 @@ def verify(rid:str,body:dict):
         if r["status"]!="waiting_input" or not r["challenge"]: raise HTTPException(409,"Run is not awaiting verification.")
         kind=db.loads(r["challenge"])["kind"]
         if kind=="otp" and (not value.strip() or len(value)>32): raise ValueError("Enter a valid verification code.")
-        if kind=="approval": value="approved"
-        c.execute("UPDATE runs SET response=? WHERE id=? AND status='waiting_input'",(config.encrypt(value),rid))
+        if kind=="approval": value="denied" if body.get("value")=="denied" else "approved"
+        if c.execute("UPDATE runs SET response=? WHERE id=? AND status='waiting_input' AND response IS NULL",(config.encrypt(value),rid)).rowcount!=1:
+            raise HTTPException(409,"Verification already submitted.")
     return {"ok":True}
 
 @app.get("/api/runs/{rid}/files/{file_path:path}")
@@ -189,6 +195,17 @@ def chat(body:dict):
     history=body.get("history",[])
     if not isinstance(history,list): history=[]
     return planner.plan(msg,current,creds,history)
+
+@app.get("/api/mcp/catalog")
+def mcp_catalog():
+    from .connectors import tool_catalog
+    from .mcp_tools import tool_descriptions
+    return {"servers":tool_catalog(),"builtin":tool_descriptions(config.ARTIFACTS)}
+
+@app.get("/api/metrics")
+def metrics():
+    with db.tx() as c:
+        return c.all("SELECT action,status,COUNT(*) AS count,AVG(latency_ms) AS avg_ms,SUM(attempts) AS attempts FROM step_metrics GROUP BY action,status")
 
 @app.get("/")
 def home(): return FileResponse(STATIC/"index.html")

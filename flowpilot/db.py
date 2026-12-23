@@ -57,6 +57,10 @@ def init():
             id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
             host TEXT NOT NULL, username TEXT NOT NULL, secret TEXT NOT NULL,
             port INTEGER NOT NULL DEFAULT 993)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS step_metrics (
+            run_id TEXT NOT NULL, step INTEGER NOT NULL, action TEXT NOT NULL,
+            attempts INTEGER NOT NULL, latency_ms INTEGER NOT NULL, status TEXT NOT NULL,
+            PRIMARY KEY(run_id,step))""")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_cred_names ON credentials(kind, name)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_runs_flow ON runs(flow_id, created)")
@@ -102,3 +106,8 @@ def reap():
 def public_run(r):
     if not r: return None
     return {k:v for k,v in r.items() if k not in ("response","definition")}
+
+def record_step(rid,step,action,attempts,latency,status):
+    with tx(True) as c:
+        c.execute("INSERT INTO step_metrics(run_id,step,action,attempts,latency_ms,status) VALUES(?,?,?,?,?,?)",
+                  (rid,step,action,attempts,latency,status))

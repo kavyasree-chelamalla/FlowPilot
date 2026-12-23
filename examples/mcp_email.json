@@ -1,0 +1,1 @@
+{"name":"Gmail MCP search","description":"Requires a delegated Gmail read-only token; approval required before querying.","allowed_hosts":[],"output_folder":"mail","steps":[{"action":"mcp_call","server":"builtin","tool":"gmail_search","arguments":"{\"query\":\"subject:report has:attachment\",\"limit\":10}","output":"matches.json"}]}
