@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlowPilot · Automation workspace</title><link rel="stylesheet" href="/static/styles.css"></head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-icon">F<span>↗</span></span><div>FlowPilot<small>Automation workspace</small></div></div>
+    <div class="nav-label">WORKSPACE</div>
+    <nav id="nav">
+      <button data-view="overview" class="active"><span>◫</span>Overview</button>
+      <button data-view="flows"><span>◇</span>Workflows</button>
+      <button data-view="builder"><span>✧</span>AI flow builder</button>
+      <button data-view="runs"><span>▷</span>Run history</button>
+      <button data-view="credentials"><span>⚿</span>Connections</button>
+    </nav>
+    <div class="side-bottom"><div class="status-dot"></div><div><b id="system-label">Connecting</b><small id="system-info">Execution workspace</small></div></div>
+  </aside>
+  <main class="main">
+    <header class="topbar"><div><small>WORKSPACE</small><span id="breadcrumb"> / Overview</span></div><div class="top-actions"><button id="refresh" class="icon-button" title="Refresh">↻</button><button id="new-flow" class="primary">+ New workflow</button></div></header>
+    <main id="content" class="content" aria-live="polite"></main>
+  </main>
+</div>
+<div id="toast" role="status"></div>
+<div id="auth" class="overlay hidden"><section class="modal"><h2>Connect to FlowPilot</h2><p>Enter the access token configured on your server.</p><form id="auth-form"><label>Access token<input id="token" type="password" autocomplete="off" required></label><button class="primary">Connect</button></form></section></div>
+<script src="/static/app.js" defer></script>
+</body></html>

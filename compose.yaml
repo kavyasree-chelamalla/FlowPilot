@@ -1,0 +1,65 @@
+x-worker-environment: &worker_environment
+  DATABASE_URL: postgresql://flowpilot:${POSTGRES_PASSWORD}@db:5432/flowpilot
+  FLOWPILOT_ENCRYPTION_KEY: ${FLOWPILOT_ENCRYPTION_KEY:?Set FLOWPILOT_ENCRYPTION_KEY in .env}
+  FLOWPILOT_DATA: /data
+  FLOWPILOT_ALLOW_PRIVATE: ${FLOWPILOT_ALLOW_PRIVATE:-false}
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: flowpilot
+      POSTGRES_USER: flowpilot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U flowpilot -d flowpilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *worker_environment
+      FLOWPILOT_TOKEN: ${FLOWPILOT_TOKEN:?Set FLOWPILOT_TOKEN in .env}
+      AI_API_URL: ${AI_API_URL:-https://api.openai.com/v1/chat/completions}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - artifacts:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  worker:
+    build: .
+    restart: unless-stopped
+    environment: *worker_environment
+    command: ["python","-m","flowpilot.worker","--concurrency","2"]
+    shm_size: 1gb
+    volumes:
+      - artifacts:/data
+    depends_on:
+      api:
+        condition: service_healthy
+  scheduler:
+    build: .
+    restart: unless-stopped
+    environment: *worker_environment
+    command: ["python","-m","flowpilot.scheduler"]
+    volumes:
+      - artifacts:/data
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  artifacts:
+  db_data:

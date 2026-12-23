@@ -1,0 +1,11 @@
+{
+  "name": "Read daily email reports",
+  "description": "Retrieve matching email attachments from an authorized IMAP mailbox.",
+  "allowed_hosts": [],
+  "output_folder": "reports/email",
+  "steps": [
+    {"action":"email_fetch","credential":"Reports mailbox","folder":"INBOX","subject":"Daily report","max_items":10,"include_body":true,"output_folder":"incoming"},
+    {"action":"read_file","file":"incoming/**/*.csv","output":"parsed/report.json"},
+    {"action":"move_file","source":"incoming/**/*.csv","destination":"archive"}
+  ]
+}

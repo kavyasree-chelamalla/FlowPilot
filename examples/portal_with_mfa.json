@@ -1,0 +1,19 @@
+{
+  "name": "Daily portal report (MFA example)",
+  "description": "Example only. Replace the fictional portal URL, connection name, and selectors with approved values.",
+  "allowed_hosts": ["portal.example.com"],
+  "output_folder": "reports/vendor",
+  "steps": [
+    {"action":"goto","url":"https://portal.example.com/login"},
+    {"action":"fill_secret","selector":"label=Email","credential":"Vendor portal","field":"username"},
+    {"action":"fill_secret","selector":"label=Password","credential":"Vendor portal","field":"password"},
+    {"action":"click","selector":"text=Sign in"},
+    {"action":"wait_for","selector":"label=Verification code"},
+    {"action":"await_otp","selector":"label=Verification code","message":"Enter your vendor portal one-time code."},
+    {"action":"click","selector":"text=Verify"},
+    {"action":"wait_for","selector":"text=Download report"},
+    {"action":"download","selector":"text=Download report","folder":"incoming"},
+    {"action":"read_file","file":"last_download","output":"parsed/report.json"},
+    {"action":"move_file","source":"last_download","destination":"archive"}
+  ]
+}
